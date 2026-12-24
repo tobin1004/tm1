@@ -45,6 +45,9 @@ body { margin:0; min-height:100vh; font-family:Arial,"Malgun Gothic",sans-serif;
 /* 웹캠 영상 테두리와 그림자 설정 */
 #webcam-container canvas { max-width:100%; height:auto; border-radius:15px; border:4px solid white; box-shadow:0 5px 18px rgba(0,0,0,0.12); }
 #webcam-container canvas.mirror { transform:scaleX(-1); } /* 화면에 보이는 웹캠 영상만 좌우 반전 */
+#webcam-container canvas.frozen { border-color:#6554bd; box-shadow:0 0 0 4px rgba(101,84,189,0.35); } /* 인식이 끝나 멈춘 화면 */
+#webcam-container { position:relative; }
+#freeze-tag { position:absolute; top:10px; left:50%; transform:translateX(-50%); background:#6554bd; color:white; font-weight:bold; font-size:14px; padding:4px 12px; border-radius:12px; display:none; }
 
 /* 3초 카운트다운 숫자를 크게 표시 */
 #countdown { font-size:65px; font-weight:bold; color:#ef6684; min-height:75px; margin-top:10px; }
@@ -137,9 +140,10 @@ button:disabled { opacity:0.5; cursor:not-allowed; }
                 <button id="resetBtn" onclick="resetGame()">↻ 점수 초기화</button>
             </div>
 
-            <div id="webcam-container">
+            <div id="webcam-container"><div id="freeze-tag">📸 인식한 화면 (멈춤)</div>
                 <span>게임 시작 버튼을 눌러주세요.</span>
             </div>
+            <div id="live" style="font-weight:bold;color:#6554bd;min-height:24px;margin-top:8px">카메라를 켜면 AI가 보는 손동작이 여기에 실시간으로 표시됩니다.</div>
             <div id="countdown"></div>
             <div id="label-container">
                 인공지능이 나의 손동작을 분석합니다.
@@ -166,188 +170,194 @@ button:disabled { opacity:0.5; cursor:not-allowed; }
 <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@latest/dist/teachablemachine-image.min.js"></script>
 
 <script>
-// 1. AI 모델 설정: model.json, metadata.json 및 가중치 파일이 저장된 폴더 경로
-const URL="./my_model/";
+// ===== 설정값: 인식이 잘 안 되면 이 숫자들만 조절해 보세요 =====
+const URL="./my_model/";          // 모델 폴더(model.json, metadata.json, weights.bin)
+const CAPTURE_MS=1500;            // GO! 이후 손을 읽는 시간(밀리초)
+const FRAME_MIN_CONF=0.60;        // 한 프레임에서 이 확률 이상일 때만 1표로 인정
+const MIN_VOTE_RATIO=0.60;        // 손으로 인정된 프레임 중 1위가 차지해야 하는 비율
+const MIN_VALID_FRAMES=5;         // 손으로 인정된 프레임이 이보다 적으면 다시 시도
 
-// 2. 전역 변수: 여러 함수에서 공통으로 사용할 모델, 웹캠 및 게임 상태
+// ===== 전역 변수 =====
 let model, webcam, isReady=false, isPlaying=false, gameOver=false;
-let myScore=0, computerScore=0; // 플레이어와 컴퓨터의 누적 승리 점수
+let myScore=0, computerScore=0;
+let lastPred=[];                  // 실시간 루프에서 가장 최근 예측 결과
+let frozen=false;                 // true이면 웹캠 화면과 AI 판단을 멈춤(인식 결과 확인용)
 
-// 3. 클래스 정보: 모델이 학습한 세 가지 손동작과 화면에 표시할 이모지 및 한글 이름
+// 화면 멈춤/재생: 인식이 끝나면 멈추고, 다음 판을 시작하면 다시 움직임
+function setFrozen(on){
+    frozen=on;
+    if(webcam) webcam.canvas.classList.toggle("frozen",on);
+    const tag=$("freeze-tag"); if(tag) tag.style.display=on?"block":"none";
+}
 const hands=["Scissors","Rock","Paper"];
 const handEmoji={Scissors:"✌️",Rock:"✊",Paper:"✋"};
 const handKorean={Scissors:"가위",Rock:"바위",Paper:"보"};
-const FAIL_MESSAGE="인식 정확도가 낮습니다. 다시 시도하세요."; // 일반적인 인식 실패 문구
-const LOW_MESSAGE="30% 이상의 결과만 인식합니다. 다시 시도해 주세요."; // 1위 확률이 40% 미만일 때의 문구
-let failMessage=FAIL_MESSAGE; // 직전 인식 실패에 사용할 문구 저장
-const startBtn=document.getElementById("startBtn"); // 게임 시작 버튼 객체 가져오기
+const startBtn=document.getElementById("startBtn");
+const $=id=>document.getElementById(id);
+function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
 
-// 지정한 시간만큼 실행을 기다리는 비동기 함수: 1000ms는 1초
-function sleep(ms) { return new Promise(resolve=>setTimeout(resolve,ms)); }
+// 클래스 이름 통일: 영어·한글 이름 모두 허용, 배경/없음 클래스는 null
+function normalizeHand(name){
+    const n=name.toLowerCase().trim();
+    if(n.includes("scissor")||n.includes("가위")) return "Scissors";
+    if(n.includes("rock")||n.includes("바위")||n.includes("주먹")) return "Rock";
+    if(n.includes("paper")||n==="보"||n.includes("보자기")) return "Paper";
+    return null; // Background, None, 없음 등
+}
 
-// 4. 게임 시작 함수: 모델 로딩, 웹캠 실행 및 한 판 진행을 담당
-async function startGame() {
-    if(isPlaying) return; // 이미 게임이 진행 중이면 중복 실행 방지
-    if(gameOver) resetGame(); // 이전 게임이 끝났다면 점수를 초기화하고 새 게임 시작
-    startBtn.disabled=true; // 모델 로딩 및 게임 진행 중 버튼 중복 클릭 방지
-    try {
-        if(!isReady) { // 모델과 웹캠은 최초 한 번만 실행하고 이후 재사용
-            document.getElementById("status").innerText="⏳ AI 모델을 불러오는 중입니다.";
-            model=await tmImage.load(URL+"model.json",URL+"metadata.json"); // 학습된 모델과 클래스 정보 로딩
-            const labels=model.getClassLabels(); // 모델에 저장된 클래스 이름 가져오기
-            const valid=hands.every(name=>labels.includes(name)); // 필요한 세 클래스가 모두 존재하는지 검사
-            if(!valid) throw new Error("모델 클래스는 Scissors, Rock, Paper여야 합니다.");
-            webcam=new tmImage.Webcam(300,300,true); // 웹캠 너비, 높이, 좌우 반전 여부 설정
-            await webcam.setup(); // 브라우저에 웹캠 사용 권한 요청 및 카메라 초기화
-            await webcam.play(); // 웹캠 영상 스트리밍 시작
-            webcam.canvas.classList.add("mirror"); // 화면에 출력되는 웹캠 영상에 좌우 반전 CSS 적용
-            document.getElementById("webcam-container").innerHTML="";
-            document.getElementById("webcam-container").appendChild(webcam.canvas); // 웹캠 영상을 HTML에 삽입
-            isReady=true; // 모델과 웹캠 준비 완료 상태 저장
-        }
-        await playRound(); // 모델 준비가 끝나면 한 판 진행
-    } catch(error) {
-        console.error(error); // 개발자 도구 콘솔에 구체적인 오류 출력
-        document.getElementById("status").innerText="오류 발생: "+error.message;
-        startBtn.disabled=false; // 오류 발생 시 다시 실행할 수 있도록 버튼 활성화
+// 1. 모델·웹캠 준비 (처음 한 번만)
+async function setup(){
+    $("status").innerText="⏳ AI 모델을 불러오는 중입니다.";
+    model=await tmImage.load(URL+"model.json",URL+"metadata.json");
+    const labels=model.getClassLabels();
+    const found=hands.filter(h=>labels.some(l=>normalizeHand(l)===h));
+    if(found.length<3) throw new Error("모델에 가위·바위·보 클래스가 모두 있어야 합니다. 현재 클래스: "+labels.join(", "));
+    webcam=new tmImage.Webcam(300,300,true);  // 정사각형, 좌우 반전(티처블 머신 웹캠 촬영과 같은 방향)
+    await webcam.setup();
+    await webcam.play();
+    webcam.canvas.classList.add("mirror"); // 기존 교안과 같은 화면 방향 유지
+    $("webcam-container").innerHTML='<div id="freeze-tag">📸 인식한 화면 (멈춤)</div>';
+    $("webcam-container").appendChild(webcam.canvas);
+    isReady=true;
+    requestAnimationFrame(loop);     // 실시간 미리보기 시작
+    $("status").innerText="✅ 준비 완료! 손이 화면 가운데에 크게 보이게 해 주세요.";
+}
+
+// 2. 실시간 루프: 웹캠 화면을 계속 갱신하고 AI 판단을 보여 줌
+let predicting=false;
+async function loop(){
+    if(frozen){ requestAnimationFrame(loop); return; } // 멈춘 동안에는 화면·판단을 갱신하지 않음
+    webcam.update();
+    if(!predicting){
+        predicting=true;
+        const pred=await model.predict(webcam.canvas);
+        predicting=false;
+        if(frozen){ requestAnimationFrame(loop); return; }
+        lastPred=pred;
+        if(!isPlaying) showBars(lastPred,null);
+        const top=[...lastPred].sort((a,b)=>b.probability-a.probability)[0];
+        const h=normalizeHand(top.className);
+        $("live").innerText="AI가 보는 손: "+(h?handKorean[h]+" "+handEmoji[h]:"손 없음")+" ("+(top.probability*100).toFixed(0)+"%)";
+    }
+    requestAnimationFrame(loop);
+}
+
+// 클래스별 확률 막대 표시
+function showBars(pred,extra){
+    const list=[...pred].sort((a,b)=>b.probability-a.probability);
+    let out="";
+    for(const p of list){
+        const h=normalizeHand(p.className);
+        const label=h?handKorean[h]:p.className;
+        const pct=(p.probability*100).toFixed(1);
+        out+=`<div class="prediction"><span class="prediction-name">${label}</span><div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div><span class="prediction-value">${pct}%</span></div>`;
+    }
+    if(extra) out+=extra;
+    $("label-container").innerHTML=out;
+}
+
+// 3. 게임 시작 버튼
+async function startGame(){
+    if(isPlaying) return;
+    if(gameOver) resetGame();
+    startBtn.disabled=true;
+    try{
+        if(!isReady) await setup();
+        await playRound();
+    }catch(e){
+        console.error(e);
+        $("status").innerText="오류: "+e.message;
+        startBtn.disabled=false;
     }
 }
 
-// 5. 한 판 진행 함수: 카운트다운, 손동작 인식, 컴퓨터 선택 및 승패 판정
-async function playRound() {
-    isPlaying=true; // 게임 진행 상태로 변경
-    document.getElementById("status").innerText="손동작을 준비하세요!";
-    document.getElementById("result").innerHTML="가위, 바위, 보 중 하나를 준비하세요.";
-    for(let i=3;i>=1;i--) { // 3초부터 1초까지 카운트다운
-        document.getElementById("countdown").innerText=i;
-        await sleep(1000); // 숫자가 1초마다 바뀌도록 대기
+// 4. 손 읽기: GO! 이후 CAPTURE_MS 동안 여러 프레임을 모아 다수결
+async function recognizeHand(){
+    const votes={Scissors:0,Rock:0,Paper:0};
+    const sum={};
+    let frames=0, valid=0, noHand=0;
+    const end=performance.now()+CAPTURE_MS;
+    while(performance.now()<end){
+        await sleep(60);
+        const pred=lastPred; if(!pred.length) continue;
+        frames++;
+        pred.forEach(p=>sum[p.className]=(sum[p.className]||0)+p.probability);
+        const top=[...pred].sort((a,b)=>b.probability-a.probability)[0];
+        const h=normalizeHand(top.className);
+        if(!h){ noHand++; continue; }               // 배경/손 없음 프레임은 투표 제외
+        if(top.probability<FRAME_MIN_CONF) continue; // 애매한 프레임은 투표 제외
+        votes[h]++; valid++;
     }
-    document.getElementById("countdown").innerText="GO!";
-    document.getElementById("status").innerText="🤖 AI가 손동작을 분석하고 있습니다.";
-    const myHand=await recognizeHand(); // AI 모델로 플레이어의 손동작 인식
-    if(myHand===null) { // 인식 결과가 없거나 정확도가 낮은 경우
-        document.getElementById("result").innerText=failMessage; // 인식 실패 문구 출력
-        document.getElementById("status").innerText=failMessage;
-        document.getElementById("countdown").innerText="";
-        isPlaying=false; // 게임 진행 상태 해제
-        startBtn.disabled=false; // 다시 시도할 수 있도록 버튼 활성화
-        startBtn.innerText="🔄 다시 시도";
-        return; // 이후 컴퓨터 선택과 승패 판정은 실행하지 않음
+    const avg=Object.keys(sum).map(k=>({className:k,probability:sum[k]/Math.max(frames,1)}));
+    const ranked=hands.map(h=>({h,v:votes[h]})).sort((a,b)=>b.v-a.v);
+    const best=ranked[0];
+    let fail="";
+    if(valid<MIN_VALID_FRAMES) fail = noHand>frames/2 ? "손이 잘 보이지 않습니다. 손을 화면 가운데에 크게 보여 주세요." : "손 모양이 애매합니다. 손을 멈추고 또렷하게 보여 주세요.";
+    else if(best.v/valid<MIN_VOTE_RATIO) fail="손 모양이 흔들렸습니다. 한 가지 모양을 유지해 주세요.";
+    if(fail){
+        showBars(avg,`<div style="margin-top:15px;font-weight:bold;color:#e05272">${fail}</div>`);
+        return {hand:null,msg:fail};
     }
-    const computerHand=hands[Math.floor(Math.random()*3)]; // 0~2 중 무작위 정수로 컴퓨터 손동작 선택
-    document.getElementById("myIcon").innerText=handEmoji[myHand]; // 플레이어 손동작 이모지 출력
-    document.getElementById("computerIcon").innerText=handEmoji[computerHand]; // 컴퓨터 손동작 이모지 출력
-    let result="", resultClass=""; // 게임 결과 문자열과 결과에 적용할 CSS 클래스
-    if(myHand===computerHand) { // 두 사람의 손동작이 같으면 무승부
-        result="무승부!"; resultClass="draw";
-    } else if((myHand==="Scissors"&&computerHand==="Paper")||(myHand==="Rock"&&computerHand==="Scissors")||(myHand==="Paper"&&computerHand==="Rock")) {
-        result="🎉 승리!"; resultClass="win"; myScore++; // 가위>보, 바위>가위, 보>바위이면 플레이어 점수 증가
-    } else {
-        result="😢 패배!"; resultClass="lose"; computerScore++; // 나머지 경우에는 컴퓨터 점수 증가
+    showBars(avg,`<div style="margin-top:15px;font-weight:bold;color:#6554bd">최종 인식: ${handKorean[best.h]} ${handEmoji[best.h]} (${best.v}/${valid} 프레임)</div>`);
+    return {hand:best.h};
+}
+
+// 5. 한 판 진행
+async function playRound(){
+    isPlaying=true;
+    setFrozen(false);  // 새 판: 화면 다시 움직임
+    $("status").innerText="손동작을 준비하세요!";
+    $("result").innerHTML="가위, 바위, 보 중 하나를 준비하세요.";
+    for(let i=3;i>=1;i--){ $("countdown").innerText=i; await sleep(1000); }
+    $("countdown").innerText="GO!";
+    $("status").innerText="🤖 AI가 손동작을 읽고 있습니다. 손을 멈춰 주세요!";
+    const r=await recognizeHand();
+    setFrozen(true);   // 인식이 끝나면 화면 멈춤
+    $("countdown").innerText="";
+    if(!r.hand){
+        $("result").innerText=r.msg; $("status").innerText=r.msg;
+        isPlaying=false; startBtn.disabled=false; startBtn.innerText="🔄 다시 시도";
+        return;
     }
-    // innerHTML을 이용해 손동작과 승패 결과를 줄바꿈하여 화면에 출력
-    document.getElementById("result").innerHTML="나: "+handKorean[myHand]+" "+handEmoji[myHand]+"<br>컴퓨터: "+handKorean[computerHand]+" "+handEmoji[computerHand]+"<br><span class='"+resultClass+"'>"+result+"</span>";
-    updateScore(); // 점수와 승리 진행 막대 업데이트
-    document.getElementById("countdown").innerText="";
-    if(myScore>=2||computerScore>=2) { // 어느 한쪽이 2승을 달성하면 3판 2선승제 종료
-        gameOver=true; // 게임 종료 상태 저장
-        if(myScore>=2) {
-            document.getElementById("result").innerHTML+="<br><br>🏆 축하합니다! 최종 승리!";
-        } else {
-            document.getElementById("result").innerHTML+="<br><br>🤖 컴퓨터 최종 승리!";
-        }
-        document.getElementById("status").innerText="게임 종료! 다시 시작할 수 있습니다.";
+    const myHand=r.hand;
+    const computerHand=hands[Math.floor(Math.random()*3)];
+    $("myIcon").innerText=handEmoji[myHand];
+    $("computerIcon").innerText=handEmoji[computerHand];
+    let result,cls;
+    if(myHand===computerHand){ result="무승부!"; cls="draw"; }
+    else if((myHand==="Scissors"&&computerHand==="Paper")||(myHand==="Rock"&&computerHand==="Scissors")||(myHand==="Paper"&&computerHand==="Rock")){ result="🎉 승리!"; cls="win"; myScore++; }
+    else { result="😢 패배!"; cls="lose"; computerScore++; }
+    $("result").innerHTML=`나: ${handKorean[myHand]} ${handEmoji[myHand]}<br>컴퓨터: ${handKorean[computerHand]} ${handEmoji[computerHand]}<br><span class='${cls}'>${result}</span>`;
+    updateScore();
+    if(myScore>=2||computerScore>=2){
+        gameOver=true;
+        $("result").innerHTML+= myScore>=2 ? "<br><br>🏆 축하합니다! 최종 승리!" : "<br><br>🤖 컴퓨터 최종 승리!";
+        $("status").innerText="게임 종료! 다시 시작할 수 있습니다.";
         startBtn.innerText="🔄 다시 시작";
-    } else { // 아직 2승을 달성한 사람이 없으면 다음 판 진행
-        document.getElementById("status").innerText="다음 판을 진행하려면 버튼을 누르세요.";
+    }else{
+        $("status").innerText="다음 판을 진행하려면 버튼을 누르세요.";
         startBtn.innerText="▶ 다음 판";
     }
-    isPlaying=false; // 한 판의 실행이 끝났으므로 게임 진행 상태 해제
-    startBtn.disabled=false; // 다음 판을 시작할 수 있도록 버튼 활성화
+    isPlaying=false; startBtn.disabled=false;
 }
 
-// 6. AI 손동작 인식 함수: 웹캠 영상 20개를 분석하여 가장 신뢰도 높은 결과 선택
-async function recognizeHand() {
-    const labels=model.getClassLabels(); // 모델의 클래스 이름 목록 가져오기
-    const total={}, votes={}; // 클래스별 확률 합계와 최고 확률 투표 횟수를 저장할 객체
-    labels.forEach(name=>{total[name]=0; votes[name]=0;}); // 모든 클래스의 초기값을 0으로 설정
-    const count=20; // 연속된 웹캠 영상 20프레임을 분석
-    for(let i=0;i<count;i++) {
-        webcam.update(); // 웹캠에서 최신 프레임을 가져와 영상 갱신
-        await tf.nextFrame(); // 브라우저의 다음 화면 프레임까지 대기
-        const prediction=await model.predict(webcam.canvas); // 현재 웹캠 영상을 AI 모델에 입력하여 클래스별 예측 확률 계산
-        let frameBest="", frameMax=-1; // 현재 프레임에서 가장 높은 확률의 클래스 저장
-        for(const p of prediction) {
-            total[p.className]+=p.probability; // 각 클래스의 예측 확률을 누적
-            if(p.probability>frameMax) { // 현재 프레임에서 가장 높은 확률을 찾음
-                frameMax=p.probability;
-                frameBest=p.className;
-            }
-        }
-        votes[frameBest]++; // 해당 프레임에서 가장 높은 확률을 얻은 클래스에 1표 추가
-        await sleep(100); // 프레임 사이에 0.1초 대기
-    }
-    // 20개 프레임의 평균 확률과 최고 확률을 얻은 투표 횟수를 하나의 배열로 구성
-    const results=labels.map(name=>({name:name,avg:total[name]/count,votes:votes[name]}));
-    results.sort((a,b)=>b.avg-a.avg); // 평균 확률이 높은 클래스부터 내림차순 정렬
-    const best=results[0], second=results[1]; // 1위 클래스와 2위 클래스 정보 가져오기
-    let output=""; // 화면에 표시할 클래스별 인식률 문자열
-    for(const p of results) {
-        const hand=normalizeHand(p.name); // 가위, 바위, 보이면 영문 이름으로 변환, 그 외(Background 등)는 null
-        const label=hand?handKorean[hand]:p.name; // 가위, 바위, 보는 한글로, Background 등은 모델의 클래스 이름 그대로 표시
-        const percentage=(p.avg*100).toFixed(1); // 0~1 사이의 확률을 백분율로 변환
-        output+=`<div class="prediction"><span class="prediction-name">${label}</span><div class="bar-bg"><div class="bar-fill" style="width:${percentage}%"></div></div><span class="prediction-value">${percentage}%</span></div>`; // 클래스 이름, 확률 막대, 백분율 출력 (Background 포함)
-    }
-    // 인식 실패 판정: 1위 평균 확률이 30% 미만이면 LOW_MESSAGE, 그 외 실패는 FAIL_MESSAGE
-    // 그 외 실패: 1위가 가위·바위·보가 아님(Background, 손 없음), 1·2위 차이 4% 미만, 1위 투표 8회 미만
-    let failed=false;
-    if(best.avg<0.30) {
-        failed=true; failMessage=LOW_MESSAGE;
-    } else if(normalizeHand(best.name)===null||(second&&best.avg-second.avg<0.04)||best.votes<8) {
-        failed=true; failMessage=FAIL_MESSAGE;
-    }
-    if(failed) {
-        output+=`<div style="margin-top:15px;font-weight:bold;color:#e05272">${failMessage}</div>`; // 실패 문구 표시
-        document.getElementById("label-container").innerHTML=output;
-        return null; // 손동작 결과를 반환하지 않음
-    }
-    output+=`<div style="margin-top:15px;font-weight:bold;color:#6554bd">최종 인식: ${handKorean[normalizeHand(best.name)]} (${best.votes}회)</div>`; // 최종 1위 손동작과 투표 횟수 표시
-    document.getElementById("label-container").innerHTML=output;
-    return normalizeHand(best.name); // AI 클래스 이름을 게임에서 사용하는 영문 이름으로 변환
+// 6. 점수 표시
+function updateScore(){
+    $("myScore").innerText=myScore; $("computerScore").innerText=computerScore;
+    ["myProgress1","myProgress2","comProgress1","comProgress2"].forEach(id=>$(id).classList.remove("active"));
+    for(let i=0;i<myScore;i++) $("myProgress"+(i+1)).classList.add("active");
+    for(let i=0;i<computerScore;i++) $("comProgress"+(i+1)).classList.add("active");
 }
 
-// 7. 클래스 이름 변환 함수: 학습된 클래스 이름을 게임 내부의 표준 이름으로 통일
-function normalizeHand(name) {
-    const n=name.toLowerCase().trim(); // 영문 소문자 변환 및 앞뒤 공백 제거
-    if(n==="scissors"||n.includes("가위")) return "Scissors";
-    if(n==="rock"||n.includes("바위")) return "Rock";
-    if(n==="paper"||n.includes("보")) return "Paper";
-    return null; // 가위, 바위, 보에 해당하지 않는 클래스(Background 등)는 처리하지 않음
-}
-
-// 8. 점수 업데이트 함수: 점수 숫자와 승리 진행 막대를 동시에 갱신
-function updateScore() {
-    document.getElementById("myScore").innerText=myScore; // 플레이어 점수 출력
-    document.getElementById("computerScore").innerText=computerScore; // 컴퓨터 점수 출력
-    const progressIds=["myProgress1","myProgress2","comProgress1","comProgress2"]; // 4개의 진행 막대 ID
-    progressIds.forEach(id=>document.getElementById(id).classList.remove("active")); // 기존 활성화 색상 초기화
-    for(let i=0;i<myScore;i++) document.getElementById("myProgress"+(i+1)).classList.add("active"); // 플레이어의 승리 횟수만큼 막대 활성화
-    for(let i=0;i<computerScore;i++) document.getElementById("comProgress"+(i+1)).classList.add("active"); // 컴퓨터의 승리 횟수만큼 막대 활성화
-}
-
-// 9. 게임 초기화 함수: 점수, 손동작, 결과 및 게임 상태를 처음으로 되돌림
-function resetGame() {
-    myScore=0; computerScore=0; // 두 플레이어의 점수 초기화
-    gameOver=false; isPlaying=false; // 게임 종료 및 진행 상태 초기화
-    updateScore(); // 화면의 점수와 진행 막대를 0점으로 갱신
-    document.getElementById("myIcon").innerText="✋";
-    document.getElementById("computerIcon").innerText="🤖";
-    document.getElementById("result").innerText="게임을 시작하세요!";
-    document.getElementById("countdown").innerText="";
-    document.getElementById("label-container").innerText="인공지능이 나의 손동작을 분석합니다.";
-    document.getElementById("status").innerText="게임 준비 완료!";
-    startBtn.innerText="🚀 게임 시작"; // 버튼 문구를 처음 상태로 복원
-    startBtn.disabled=false; // 게임 시작 버튼 활성화
+// 7. 초기화
+function resetGame(){
+    myScore=0; computerScore=0; gameOver=false; isPlaying=false;
+    setFrozen(false);
+    updateScore();
+    $("myIcon").innerText="✋"; $("computerIcon").innerText="🤖";
+    $("result").innerText="게임을 시작하세요!"; $("countdown").innerText="";
+    $("status").innerText=isReady?"게임 준비 완료!":"게임 준비 완료!";
+    startBtn.innerText="🚀 게임 시작"; startBtn.disabled=false;
 }
 </script>
 </body>
