@@ -47,7 +47,7 @@ body { margin:0; min-height:100vh; font-family:Arial,"Malgun Gothic",sans-serif;
 #webcam-container canvas.mirror { transform:scaleX(-1); } /* 화면에 보이는 웹캠 영상만 좌우 반전 */
 #webcam-container canvas.frozen { border-color:#6554bd; box-shadow:0 0 0 4px rgba(101,84,189,0.35); } /* 인식이 끝나 멈춘 화면 */
 #webcam-container { position:relative; }
-#freeze-tag { position:absolute; top:10px; left:50%; transform:translateX(-50%); background:#6554bd; color:white; font-weight:bold; font-size:14px; padding:4px 12px; border-radius:12px; display:none; }
+#freeze-tag { position:absolute; top:10px; left:50%; transform:translateX(-50%); background:#6554bd; color:white; font-weight:bold; font-size:14px; padding:4px 12px; border-radius:12px; display:none; z-index:5; }
 
 /* 3초 카운트다운 숫자를 크게 표시 */
 #countdown { font-size:65px; font-weight:bold; color:#ef6684; min-height:75px; margin-top:10px; }
